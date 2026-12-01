@@ -1,6 +1,9 @@
 # acme-az-aca
 
 [![CI](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml)
+[![Security scan](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml)
+[![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-az-aca)](https://github.com/emilgruzalski/acme-az-aca/releases/latest)
+[![License](https://img.shields.io/github/license/emilgruzalski/acme-az-aca)](LICENSE)
 
 Automates Let's Encrypt certificate issuance and renewal for Azure Container Apps. Runs as a sidecar — handles HTTP-01 challenges, converts PEM to PFX in-memory, and imports directly into Azure Key Vault.
 
@@ -159,6 +162,8 @@ The import itself usually succeeds — check the container logs for `importing c
 
 ## Security
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 - Runs as `nonroot` in a distroless image — no shell, no package manager
 - Prefer Managed Identity over Service Principal credentials
 - Pass secrets via Container Apps secrets or Key Vault references, not plain env vars
@@ -179,41 +184,13 @@ cosign verify ghcr.io/emilgruzalski/acme-az-aca:1.2.6 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-## Development
+## Contributing
 
-Plain Go tooling, no build system:
+Contributions are welcome — bug reports, documentation, tests and code. [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup (plain Go tooling, plus Docker for the end-to-end test against Pebble and a mock Key Vault), the coding guidelines, the pull request process and how releases are cut.
 
-```bash
-go test -race -cover ./...   # tests
-go vet ./...                 # static analysis
-gofmt -l .                   # formatting check
-golangci-lint run            # lint (CI pins golangci-lint v2)
-go build ./cmd/acme-az-aca   # binary
-e2e/run.sh                   # end-to-end test (Docker + jq)
-```
-
-### Layout
-
-```text
-cmd/acme-az-aca/    entry point: wiring, renewal loop, HTTP server, /status
-internal/config/    environment variables → Config, with validation
-internal/acme/      lego client, ACME account, HTTP-01 challenge handler
-internal/keyvault/  renewal decision, ACME account key, certificate import
-internal/pfx/       PEM → PFX conversion, private key parsing
-internal/notify/    SMTP error notifications
-e2e/                end-to-end test (see below)
-```
-
-### End-to-end test
-
-[`e2e/run.sh`](e2e/run.sh) builds the image and runs full renewal cycles against it, with no Azure account or public port needed. The app runs unchanged; [`e2e/compose.yaml`](e2e/compose.yaml) only redirects what it talks to:
-
-- **ACME**: [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA, which really validates HTTP-01 against the app's port 80. `pebble-challtestsrv` resolves the test domains to the app.
-- **Key Vault and managed identity**: [`e2e/mockkv`](e2e/mockkv), served as `testkv.vault.azure.net` inside the compose network. It speaks the Key Vault protocol the SDK uses, including the 401 bearer challenge, and the managed identity token endpoint Container Apps provides. On import it rejects a PFX whose key does not match the leaf or whose chain does not verify to Pebble's root.
-
-The scenarios are: first issuance (with the ACME account key persisted), a restart that reuses the key and skips a valid cert, a reissue when a domain is added to `DOMAINS`, a renewal inside the `RENEW_BEFORE_DAYS` window, a Key Vault outage that aborts the cycle without requesting a cert and turns `/status` unhealthy, and a clean shutdown on SIGTERM. Real RBAC, the real vault's PFX parsing and Container Apps ingress are out of scope; test those against the LE staging CA (see [Troubleshooting](#troubleshooting)).
-
-CI ([ci.yml](.github/workflows/ci.yml)) runs the same checks plus a `go mod tidy` check, `govulncheck`, the end-to-end test, and a Docker build gated by a Trivy CVE scan on every push and PR. On `v*` tags the image is pushed to ghcr.io with an SPDX SBOM and provenance attestations, signed with cosign (and the signature verified in the same job), and a GitHub Release is created with the changelog section as notes and the SBOM attached. A separate weekly workflow ([scan.yml](.github/workflows/scan.yml)) re-verifies the **published** image's signature and rescans the image and the Go dependencies, so CVEs discovered after a release surface without a commit.
+- Questions and problems: [SUPPORT.md](SUPPORT.md)
+- Security vulnerabilities: report privately as described in [SECURITY.md](SECURITY.md), not as public issues
+- This project follows a [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ## License
 

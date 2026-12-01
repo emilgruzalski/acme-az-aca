@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- README: the Development section moved to CONTRIBUTING.md and is replaced by a short Contributing section; added Security scan, release and license badges.
+- README restructured to the layout shared with [detect-project](https://github.com/emilgruzalski/detect-project): introduction with key features, Requirements, Quick start, Configuration (now with an Endpoints table), Recipes (staging CA, email notifications, running locally, building from source), How it works, Troubleshooting, Security, Support and License. The Development section moved to CONTRIBUTING.md; added Security scan, release and license badges.
+
+### Fixed
+
+- README: switching from the staging to the production CA now says to delete the staging certificate or change `AZURE_CERT_NAME` — the renewal check does not look at the issuer, so a valid staging certificate was kept. Troubleshooting refers to the log lines the app actually writes (`certificate renewed`, `uploading to key vault`) instead of a nonexistent `importing certificate`.
 
 ## [1.3.2] - 2026-11-21
 

@@ -5,7 +5,132 @@
 [![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-az-aca)](https://github.com/emilgruzalski/acme-az-aca/releases/latest)
 [![License](https://img.shields.io/github/license/emilgruzalski/acme-az-aca)](LICENSE)
 
-Automates Let's Encrypt certificate issuance and renewal for Azure Container Apps. Runs as a sidecar — handles HTTP-01 challenges, converts PEM to PFX in-memory, and imports directly into Azure Key Vault.
+A sidecar container that keeps **Let's Encrypt certificates for Azure Container Apps** issued and renewed: it answers the ACME HTTP-01 challenges, converts the certificate to PFX in memory and imports it into **Azure Key Vault**, where your Container Apps custom domains pick it up.
+
+Use it to serve your own domains on Container Apps with free, automatically renewed certificates — without a cron job, a VM or certificates copied around by hand.
+
+- **Hands-off renewal** — checks Key Vault every 24 hours and renews 30 days before expiry or as soon as `DOMAINS` changes; failed cycles retry after an hour and the outcome of the last one is reported at `/status`.
+- **Key Vault native** — PEM → PFX conversion in memory (RSA and ECDSA, no OpenSSL), imported straight into Key Vault; the ACME account key is kept there too, so restarts reuse the same Let's Encrypt account.
+- **Locked down** — distroless `nonroot` multi-arch image, managed identity authentication, cosign-signed releases with SBOM and provenance attestations.
+
+## Requirements
+
+- An Azure Key Vault and a managed identity (or service principal) with **Key Vault Certificates Officer** on it — plus **Key Vault Secrets Officer** for ACME account persistence (recommended; without it a new Let's Encrypt account is registered on every restart).
+- Port 80 publicly reachable from the internet, so Let's Encrypt can reach the ingress for HTTP-01.
+- DNS for every domain in `DOMAINS` pointing to the Container Apps environment's load balancer.
+- Exactly **one replica** — HTTP-01 challenge tokens are held in memory, so a second replica would answer challenges with 404.
+
+## Quick start
+
+### Deploy to Azure Container Apps
+
+```bash
+az containerapp create \
+  --name acme-az-aca \
+  --resource-group mygroup \
+  --environment myenv \
+  --image ghcr.io/emilgruzalski/acme-az-aca:latest \
+  --target-port 80 \
+  --ingress external \
+  --min-replicas 1 \
+  --max-replicas 1 \
+  --env-vars \
+    DOMAINS="dev.example.com,prd.example.com" \
+    EMAIL="admin@example.com" \
+    AZURE_KEYVAULT_NAME="<keyvault-name>"
+```
+
+> [!IMPORTANT]
+> Set up the ingress rule routing `/.well-known/acme-challenge/*` to this container **before** the first certificate run. Without it the HTTP-01 challenge times out and you burn Let's Encrypt rate limits (5 failed validations per domain per hour, 5 duplicate certificates per week). Try it against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+
+Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`.
+
+## Configuration
+
+### Required
+
+| Variable | Description |
+| --- | --- |
+| `DOMAINS` | Comma-separated domain list (e.g. `dev.example.com,prd.example.com`) |
+| `EMAIL` | Contact email for Let's Encrypt account registration |
+| `AZURE_KEYVAULT_NAME` | Azure Key Vault name |
+
+### Optional
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AZURE_CERT_NAME` | `acme-cert` | Certificate name in Key Vault |
+| `ACME_ACCOUNT_SECRET_NAME` | `acme-account-key` | Key Vault secret holding the ACME account key; set empty to disable persistence |
+| `CHECK_INTERVAL` | `24h` | Renewal check interval (Go duration format), randomized by ±10% |
+| `RETRY_INTERVAL` | `1h` | Retry delay after a failed cycle (capped at `CHECK_INTERVAL`), randomized by ±10% |
+| `RENEW_BEFORE_DAYS` | `30` | Days before expiry to trigger renewal |
+| `ACME_CA_URL` | Let's Encrypt production directory | ACME directory URL — point at the Let's Encrypt staging endpoint when testing |
+| `PFX_PASSWORD` | *(empty)* | PFX password |
+| `NOTIFY_EMAIL_ENABLED` | `false` | Enable SMTP error notifications |
+| `SMTP_HOST` | — | SMTP server hostname |
+| `SMTP_PORT` | `587` | SMTP port |
+| `SMTP_USERNAME` | — | SMTP username |
+| `SMTP_PASSWORD` | — | SMTP password |
+| `SMTP_FROM` | `$EMAIL` | Notification sender address |
+| `SMTP_TO` | `$EMAIL` | Notification recipient address |
+
+### Authentication
+
+Uses [`DefaultAzureCredential`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azidentity#NewDefaultAzureCredential). In Container Apps, assign a managed identity with Key Vault Certificates Officer (plus Key Vault Secrets Officer for ACME account persistence) — no credentials in environment variables needed. For local runs or CI, fall back to a service principal via `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`.
+
+### Endpoints
+
+| Path | Description |
+| --- | --- |
+| `/.well-known/acme-challenge/*` | HTTP-01 challenge responses for Let's Encrypt |
+| `/healthz` | Liveness probe — always `200` while the process runs |
+| `/status` | Outcome of the last renewal cycle as JSON (`healthy`, `last_check`, `last_success`, `last_error`) |
+
+## Recipes
+
+### Test against the Let's Encrypt staging CA
+
+Point `ACME_CA_URL` at the staging directory until the ingress rule and DNS are proven. Staging certificates are not trusted by browsers, but the flow is identical and its rate limits are far higher:
+
+```bash
+ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory
+```
+
+To switch to production, remove the variable **and** either delete the staging certificate from Key Vault or set a new `AZURE_CERT_NAME`. The renewal check looks only at expiry and domains, not at the issuer, so a valid staging certificate would otherwise be kept until it nears expiry.
+
+### Get an email when a cycle fails
+
+```bash
+NOTIFY_EMAIL_ENABLED=true
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=your-email@gmail.com
+SMTP_PASSWORD=your-app-password   # App Password, not your account password
+```
+
+Notifications go to `SMTP_TO` (default: `EMAIL`). Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable.
+
+### Run locally
+
+```bash
+docker run -d \
+  -p 80:80 \
+  -e DOMAINS="dev.example.com,prd.example.com" \
+  -e EMAIL="admin@example.com" \
+  -e AZURE_TENANT_ID="<tenant-id>" \
+  -e AZURE_CLIENT_ID="<client-id>" \
+  -e AZURE_CLIENT_SECRET="<client-secret>" \
+  -e AZURE_KEYVAULT_NAME="<keyvault-name>" \
+  ghcr.io/emilgruzalski/acme-az-aca:latest
+```
+
+Port 80 must be publicly reachable for the ACME challenge — running locally without a tunnel won't get you a certificate, but is fine for testing startup and the `/healthz` endpoint.
+
+### Build the image from source
+
+```bash
+docker build -t acme-az-aca .
+```
 
 ## How it works
 
@@ -30,118 +155,15 @@ Runs as a long-lived sidecar alongside your app containers. An ingress rule rout
 
 On each cycle (default: 24h):
 
-1. Check the cert in Key Vault — renew when it's missing, doesn't cover every domain in `DOMAINS`, or expires within the threshold (default: 30 days); otherwise skip and sleep. A transient Key Vault error aborts the cycle instead of triggering a needless reissue.
-2. Request a new cert from Let's Encrypt via ACME HTTP-01.
-3. Let's Encrypt calls `http://<domain>/.well-known/acme-challenge/<token>` — the ingress routes it here, we respond with the token.
-4. Convert PEM → PFX in-memory (no OpenSSL, handles RSA and ECDSA).
+1. Check the certificate in Key Vault — renew when it is missing, doesn't cover every domain in `DOMAINS`, or expires within the threshold (default: 30 days); otherwise skip and sleep. A transient Key Vault error aborts the cycle instead of triggering a needless reissue.
+2. Request a new certificate from Let's Encrypt via ACME HTTP-01.
+3. Let's Encrypt calls `http://<domain>/.well-known/acme-challenge/<token>` — the ingress routes it here, and the container responds with the token.
+4. Convert PEM → PFX in memory (no OpenSSL, handles RSA and ECDSA).
 5. Import the PFX into Key Vault. Container Apps picks it up for custom domain bindings.
 
-If any step fails and SMTP is configured, an error notification goes out and the cycle retries after `RETRY_INTERVAL` (default: 1h) instead of waiting out the full check interval. Both waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
+If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h) instead of waiting out the full check interval. Both waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
 
-The ACME account key is persisted as a Key Vault secret (default name: `acme-account-key`), so restarts reuse the same Let's Encrypt account instead of registering a new one each time — LE rate-limits new registrations per IP.
-
-## Requirements
-
-- Azure Key Vault
-- Service Principal or Managed Identity with **Key Vault Certificates Officer** on the vault
-- For ACME account persistence (recommended): **Key Vault Secrets Officer** as well — without it the app still works, but registers a fresh LE account on every restart
-- Port 80 publicly reachable from the internet (Let's Encrypt needs to reach the ingress for HTTP-01)
-- DNS for every domain in `DOMAINS` pointing to the Container Apps Environment load balancer
-- Exactly **one replica** — HTTP-01 challenge tokens are held in memory, so a second replica would answer challenges with 404
-
-## Build
-
-Release images are published to GitHub Container Registry on `v*` tags, as a multi-arch manifest for `linux/amd64` and `linux/arm64` (Docker picks the right one automatically):
-
-```bash
-docker pull ghcr.io/emilgruzalski/acme-az-aca:latest
-```
-
-Or build locally:
-
-```bash
-docker build -t acme-az-aca .
-```
-
-## Run locally
-
-```bash
-docker run -d \
-  -p 80:80 \
-  -e DOMAINS="dev.example.com,prd.example.com" \
-  -e EMAIL="admin@example.com" \
-  -e AZURE_TENANT_ID="<tenant-id>" \
-  -e AZURE_CLIENT_ID="<client-id>" \
-  -e AZURE_CLIENT_SECRET="<client-secret>" \
-  -e AZURE_KEYVAULT_NAME="<keyvault-name>" \
-  acme-az-aca
-```
-
-Port 80 must be publicly reachable for the ACME challenge — running locally without a tunnel won't get you a cert, but is fine for testing startup and the `/healthz` endpoint.
-
-## Deploy to Azure Container Apps
-
-```bash
-az containerapp create \
-  --name acme-az-aca \
-  --resource-group mygroup \
-  --environment myenv \
-  --image ghcr.io/emilgruzalski/acme-az-aca:latest \
-  --target-port 80 \
-  --ingress external \
-  --min-replicas 1 \
-  --max-replicas 1 \
-  --env-vars \
-    DOMAINS="dev.example.com,prd.example.com" \
-    EMAIL="admin@example.com" \
-    AZURE_KEYVAULT_NAME="<keyvault-name>"
-```
-
-> [!IMPORTANT]
-> Set up the ingress rule routing `/.well-known/acme-challenge/*` to this container **before** the first certificate run. Without it the HTTP-01 challenge times out and you'll burn Let's Encrypt rate limits (5 failed validations/domain/hour, 5 duplicate certs/week).
-
-## Configuration
-
-### Required
-
-| Variable | Description |
-| --- | --- |
-| `DOMAINS` | Comma-separated domain list (e.g. `dev.example.com,prd.example.com`) |
-| `EMAIL` | Contact email for Let's Encrypt account registration |
-| `AZURE_KEYVAULT_NAME` | Azure Key Vault name |
-
-### Optional
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `AZURE_CERT_NAME` | `acme-cert` | Certificate name in Key Vault |
-| `ACME_ACCOUNT_SECRET_NAME` | `acme-account-key` | Key Vault secret holding the ACME account key; set empty to disable persistence |
-| `CHECK_INTERVAL` | `24h` | Renewal check interval (Go duration format), randomized by ±10% |
-| `RETRY_INTERVAL` | `1h` | Retry delay after a failed cycle (capped at `CHECK_INTERVAL`), randomized by ±10% |
-| `RENEW_BEFORE_DAYS` | `30` | Days before expiry to trigger renewal |
-| `ACME_CA_URL` | LE production directory | ACME directory URL — point at the LE staging endpoint when testing |
-| `PFX_PASSWORD` | *(empty)* | PFX password |
-| `NOTIFY_EMAIL_ENABLED` | `false` | Enable SMTP error notifications |
-| `SMTP_HOST` | — | SMTP server hostname |
-| `SMTP_PORT` | `587` | SMTP port |
-| `SMTP_USERNAME` | — | SMTP username |
-| `SMTP_PASSWORD` | — | SMTP password |
-| `SMTP_FROM` | `$EMAIL` | Notification sender address |
-| `SMTP_TO` | `$EMAIL` | Notification recipient address |
-
-### Authentication
-
-Uses [`DefaultAzureCredential`](https://pkg.go.dev/github.com/Azure/azure-sdk-for-go/sdk/azidentity#NewDefaultAzureCredential). In Container Apps, assign a managed identity with Key Vault Certificates Officer (plus Key Vault Secrets Officer for ACME account persistence) — no credentials in env vars needed. For local runs or CI, fall back to a Service Principal via `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
-
-### SMTP notifications
-
-```bash
-NOTIFY_EMAIL_ENABLED=true
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USERNAME=your-email@gmail.com
-SMTP_PASSWORD=your-app-password   # App Password, not your account password
-```
+The ACME account key is persisted as a Key Vault secret (default name: `acme-account-key`), so restarts reuse the same Let's Encrypt account instead of registering a new one each time — Let's Encrypt rate-limits new registrations per IP.
 
 ## Troubleshooting
 
@@ -149,25 +171,25 @@ SMTP_PASSWORD=your-app-password   # App Password, not your account password
 Let's Encrypt couldn't reach port 80. Check that the `/.well-known/acme-challenge/*` ingress rule is in place, DNS for all domains resolves to the load balancer, and nothing is blocking inbound port 80.
 
 **Key Vault access denied**
-The identity (managed or SP) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new LE account.
+The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account.
 
 **Is it healthy right now?**
 `GET /status` returns the outcome of the last renewal cycle as JSON (`healthy`, `last_check`, `last_success`, `last_error`). `/healthz` is a pure liveness probe and always returns 200 while the process runs.
 
 **Certificate not updating in Container Apps**
-The import itself usually succeeds — check the container logs for `importing certificate`. ACA custom domain binding refresh can take a few minutes after the import.
+The import itself usually succeeds — a `certificate renewed` line in the container logs confirms it, while a failed import logs `certificate cycle failed` with `uploading to key vault: …`. The Container Apps custom domain binding can take a few minutes to refresh after the import.
 
 **Hitting Let's Encrypt rate limits**
-5 failed validations per domain per hour, 5 duplicate certs per week. Test against the staging CA first by setting `ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory`. Staging certs aren't trusted by browsers but the flow is identical.
+5 failed validations per domain per hour, 5 duplicate certificates per week. Test against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+
+Still stuck? See [Support](#support).
 
 ## Security
 
-To report a vulnerability, see [SECURITY.md](SECURITY.md).
-
-- Runs as `nonroot` in a distroless image — no shell, no package manager
-- Prefer Managed Identity over Service Principal credentials
-- Pass secrets via Container Apps secrets or Key Vault references, not plain env vars
-- Port 80 only needs to be reachable while Let's Encrypt is actively verifying challenges
+- Runs as `nonroot` in a distroless image — no shell, no package manager.
+- Prefer a managed identity over service principal credentials.
+- Pass secrets via Container Apps secrets or Key Vault references, not plain environment variables.
+- Port 80 only needs to be reachable while Let's Encrypt is actively verifying challenges.
 - Release images carry SBOM and provenance attestations and are signed with [cosign](https://github.com/sigstore/cosign) (keyless, GitHub OIDC):
 
 ```bash
@@ -184,13 +206,13 @@ cosign verify ghcr.io/emilgruzalski/acme-az-aca:1.2.6 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-## Contributing
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) — please do not open a public issue.
 
-Contributions are welcome — bug reports, documentation, tests and code. [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup (plain Go tooling, plus Docker for the end-to-end test against Pebble and a mock Key Vault), the coding guidelines, the pull request process and how releases are cut.
+## Support
 
-- Questions and problems: [SUPPORT.md](SUPPORT.md)
-- Security vulnerabilities: report privately as described in [SECURITY.md](SECURITY.md), not as public issues
-- This project follows a [Code of Conduct](CODE_OF_CONDUCT.md)
+- **Questions and bugs** — [GitHub Issues](https://github.com/emilgruzalski/acme-az-aca/issues); see [SUPPORT.md](SUPPORT.md) for what to include.
+- **Changes between versions** — [CHANGELOG.md](CHANGELOG.md).
+- **Contributing** — contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, the end-to-end test and the pull request process. This project follows a [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

@@ -1,5 +1,8 @@
 # acme-az-aca
 
+> [!WARNING]
+> **This project is no longer maintained.** The repository is archived, and the published images receive no further dependency or security updates. For most setups, the [free managed certificates](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) built into Azure Container Apps cover the same need without running anything yourself.
+
 [![CI](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml)
 [![Security scan](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml)
 [![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-az-aca)](https://github.com/emilgruzalski/acme-az-aca/releases/latest)
